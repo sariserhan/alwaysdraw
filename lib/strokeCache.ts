@@ -2,12 +2,10 @@
 // every stroke on each pan or zoom frame is what made gestures stutter, so
 // while the camera moves we paint a cached image of the committed strokes and
 // transform it to the current camera instead. The cache is rebuilt only when
-// the gesture starts, when the view nears the cache's edge, or when zoomed in
-// far enough that the cached pixels would look soft. Once the gesture settles
-// the strokes are redrawn crisply from the live data.
+// the view leaves the cache's edge. Zooming in reuses those pixels until the
+// gesture settles, when strokes are redrawn crisply from the live data.
 
 export const STROKE_CACHE_MARGIN = 0.5; // cache extends this far past the viewport on each side (larger costs more per-frame blit)
-export const MAX_CACHED_ZOOM_IN = 1.5; // rebuild once zoomed in past this ratio, before the cache blurs
 export const GESTURE_SETTLE_MS = 150; // quiet time after the last camera move before a crisp redraw
 export const CAMERA_SYNC_INTERVAL_MS = 200; // max rate of React camera-state updates during a gesture
 
@@ -52,7 +50,8 @@ function cacheMapping(frame: StrokeCacheFrame, camera: CameraLike, width: number
   };
 }
 
-/** True when the cached image still covers the whole viewport at a sharp enough zoom. */
+/** True when the cached image still covers the whole viewport. Sharpness is
+ * restored after the gesture; rebuilding during zoom blocks input on busy walls. */
 export function strokeCacheCovers(
   frame: StrokeCacheFrame,
   camera: CameraLike,
@@ -60,7 +59,6 @@ export function strokeCacheCovers(
   height: number,
 ): boolean {
   if (frame.viewportWidth !== width || frame.viewportHeight !== height) return false;
-  if (camera.zoom / frame.camera.zoom > MAX_CACHED_ZOOM_IN) return false;
   const { scale, offsetX, offsetY } = cacheMapping(frame, camera, width, height);
   return (
     offsetX >= 0 &&
@@ -94,10 +92,31 @@ export function strokeCacheDrawRect(
 export class StrokeCache {
   private canvas: HTMLCanvasElement | null = null;
   private frame: StrokeCacheFrame | null = null;
+  private dpr = 1;
 
   /** Call whenever the committed strokes change; the next draw rebuilds. */
   invalidate(): void {
     this.frame = null;
+  }
+
+  /** Seed the next gesture from the crisp committed layer already on screen.
+   * Call before painting pending strokes, previews, or the grid. */
+  capture(ctx: CanvasRenderingContext2D, camera: CameraLike, width: number, height: number, dpr: number): void {
+    const canvas = this.canvas ?? document.createElement("canvas");
+    canvas.width = ctx.canvas.width;
+    canvas.height = ctx.canvas.height;
+    const cacheCtx = canvas.getContext("2d");
+    if (!cacheCtx) {
+      this.invalidate();
+      return;
+    }
+    cacheCtx.drawImage(ctx.canvas, 0, 0);
+    this.canvas = canvas;
+    this.dpr = dpr;
+    this.frame = {
+      camera: { ...camera }, viewportWidth: width, viewportHeight: height,
+      cacheWidth: width, cacheHeight: height,
+    };
   }
 
   draw(
@@ -108,7 +127,7 @@ export class StrokeCache {
     dpr: number,
     paintCommitted: (cacheCtx: CanvasRenderingContext2D, frame: StrokeCacheFrame) => void,
   ): void {
-    if (!this.frame || !strokeCacheCovers(this.frame, camera, width, height)) {
+    if (!this.frame || this.dpr !== dpr || !strokeCacheCovers(this.frame, camera, width, height)) {
       this.build(camera, width, height, dpr, paintCommitted);
     }
     if (this.canvas && this.frame) {
@@ -139,5 +158,6 @@ export class StrokeCache {
     paintCommitted(cacheCtx, frame);
     this.canvas = canvas;
     this.frame = frame;
+    this.dpr = dpr;
   }
 }

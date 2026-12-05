@@ -1,10 +1,11 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { worldToScreen } from "./coordinates";
 import {
   createStrokeCacheFrame,
   strokeCacheCovers,
   strokeCacheDrawRect,
   STROKE_CACHE_MARGIN,
+  StrokeCache,
 } from "./strokeCache";
 
 const W = 1000;
@@ -39,14 +40,50 @@ describe("strokeCache", () => {
     expect(strokeCacheCovers(frame, { ...base, x: pastEdge }, W, H)).toBe(false);
   });
 
-  it("stops covering once zoomed in far enough that cached pixels would look soft", () => {
+  it("keeps reusing pixels throughout a deep zoom until the gesture settles", () => {
     const frame = createStrokeCacheFrame(base, W, H);
     expect(strokeCacheCovers(frame, { ...base, zoom: base.zoom * 1.4 }, W, H)).toBe(true);
-    expect(strokeCacheCovers(frame, { ...base, zoom: base.zoom * 1.6 }, W, H)).toBe(false);
+    expect(strokeCacheCovers(frame, { ...base, zoom: base.zoom * 16 }, W, H)).toBe(true);
   });
 
   it("stops covering when the viewport is resized", () => {
     const frame = createStrokeCacheFrame(base, W, H);
     expect(strokeCacheCovers(frame, base, W + 1, H)).toBe(false);
+  });
+});
+
+describe("StrokeCache reuse", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function setup() {
+    const cachedContext = { setTransform: vi.fn(), drawImage: vi.fn() };
+    const cachedCanvas = { width: 0, height: 0, getContext: () => cachedContext };
+    vi.stubGlobal("document", { createElement: () => cachedCanvas });
+    const ctx = { canvas: { width: W * 2, height: H * 2 }, drawImage: vi.fn() } as unknown as CanvasRenderingContext2D;
+    return { ctx, cachedContext, cache: new StrokeCache(), paint: vi.fn() };
+  }
+
+  it("uses the already-painted committed layer for the first and subsequent zoom frames", () => {
+    const { ctx, cachedContext, cache, paint } = setup();
+    cache.capture(ctx, base, W, H, 2);
+    for (const zoom of [0.6, 1, 2, 8]) cache.draw(ctx, { ...base, zoom }, W, H, 2, paint);
+    expect(cachedContext.drawImage).toHaveBeenCalledWith(ctx.canvas, 0, 0);
+    expect(paint).not.toHaveBeenCalled();
+    expect(ctx.drawImage).toHaveBeenCalledTimes(4);
+  });
+
+  it("rebuilds for exposed space, changed artwork, and a new pixel ratio", () => {
+    const { ctx, cache, paint } = setup();
+    cache.capture(ctx, base, W, H, 2);
+    const panned = { ...base, x: base.x + W * 4 };
+    cache.draw(ctx, panned, W, H, 2, paint);
+    expect(paint).toHaveBeenCalledTimes(1);
+    cache.draw(ctx, panned, W, H, 2, paint);
+    expect(paint).toHaveBeenCalledTimes(1);
+    cache.invalidate();
+    cache.draw(ctx, panned, W, H, 2, paint);
+    expect(paint).toHaveBeenCalledTimes(2);
+    cache.draw(ctx, panned, W, H, 1, paint);
+    expect(paint).toHaveBeenCalledTimes(3);
   });
 });

@@ -121,6 +121,7 @@ import { drawLaserTrails, type LaserTrail } from "@/lib/laser";
 import { drawGridOverlay, snapPointToGrid, type GridConfig } from "@/lib/grid";
 import { getVisibleTileKeys, getTileKeysForStroke, getTileCoords, getTileId, TILE_SIZE } from "@/lib/tiling";
 import { findStrokeNearPoint } from "@/lib/hitTest";
+import { getVisibleStrokes } from "@/lib/visibleStrokes";
 import { wallBackend, boardBackend } from "@/lib/canvasBackend";
 
 const MIN_CURSOR_DIAMETER_PX = 4;
@@ -255,8 +256,12 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
   // ever had just to find the handful in one tile — kept in sync at every
   // site that pushes to or removes from committedRef.
   const strokesByTileRef = useRef<Map<string, ServerStroke[]>>(new Map());
+  const untiledStrokesRef = useRef<Map<string, ServerStroke>>(new Map());
   const addToTileIndex = useCallback((stroke: ServerStroke) => {
-    if (!stroke.tiles || stroke.tiles.length === 0) return;
+    if (!stroke.tiles || stroke.tiles.length === 0) {
+      untiledStrokesRef.current.set(stroke.clientStrokeId, stroke);
+      return;
+    }
     for (const tileId of stroke.tiles) {
       const bucket = strokesByTileRef.current.get(tileId);
       if (bucket) bucket.push(stroke);
@@ -264,6 +269,7 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
     }
   }, []);
   const removeFromTileIndex = useCallback((clientStrokeId: string, tiles: string[] | undefined) => {
+    untiledStrokesRef.current.delete(clientStrokeId);
     if (!tiles || tiles.length === 0) return;
     for (const tileId of tiles) {
       const bucket = strokesByTileRef.current.get(tileId);
@@ -594,7 +600,7 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
 
   // `fromGestureCache` is the pan/zoom path: committed strokes come from the
   // cached image (rebuilt only when the view leaves it). Everything else is a
-  // full replay, which also invalidates the cache.
+  // full replay, which seeds the next gesture's cache before overlays paint.
   const redrawStrokes = useCallback((fromGestureCache = false) => {
     const ctx = ctxRef.current;
     if (!ctx) return;
@@ -603,47 +609,38 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
 
     const maxSeqFilter = isReplayMode ? replaySequenceIndex : Infinity;
 
-    // Spatial Tile Partitioning & Viewport-Bounded Culling
-    const visibleTileKeys = getVisibleTileKeys(
-      cameraRef.current,
-      width,
-      height,
-      WORLD_WIDTH,
-      WORLD_HEIGHT,
-      TILE_SIZE,
-      1,
-    );
-    const visibleTileSet = new Set(visibleTileKeys);
-    if (visibleTileKeys.length !== visibleTileCountRef.current) {
-      visibleTileCountRef.current = visibleTileKeys.length;
-      setVisibleTileCount(visibleTileKeys.length);
-    }
-
     if (fromGestureCache && !isReplayMode) {
       strokeCache.draw(ctx, cameraRef.current, width, height, window.devicePixelRatio || 1, (cacheCtx, frame) => {
         // Culling uses the cache's own, larger viewport at the camera it was built for.
-        const tileSet = new Set(
+        const candidates = getVisibleStrokes(
+          committedRef.current, strokesByTileRef.current, untiledStrokesRef.current,
           getVisibleTileKeys(frame.camera, frame.cacheWidth, frame.cacheHeight, WORLD_WIDTH, WORLD_HEIGHT, TILE_SIZE, 1),
         );
-        for (const s of committedRef.current) {
-          if (s.tiles && s.tiles.length > 0 && !s.tiles.some((t) => tileSet.has(t))) continue;
+        for (const s of candidates) {
           paintOneStroke(cacheCtx, frame.cacheWidth, frame.cacheHeight, s, frame.camera);
         }
       });
     } else {
       strokeCache.invalidate();
-      for (const s of committedRef.current) {
+      const tileKeys = getVisibleTileKeys(cameraRef.current, width, height, WORLD_WIDTH, WORLD_HEIGHT, TILE_SIZE, 1);
+      if (visibleTileCountRef.current !== tileKeys.length) {
+        visibleTileCountRef.current = tileKeys.length;
+        setVisibleTileCount(tileKeys.length);
+      }
+      const candidates = getVisibleStrokes(
+        committedRef.current, strokesByTileRef.current, untiledStrokesRef.current,
+        tileKeys,
+      );
+      for (const s of candidates) {
         if (s.sequence <= maxSeqFilter) {
-          if (s.tiles && s.tiles.length > 0) {
-            if (!s.tiles.some((t) => visibleTileSet.has(t))) {
-              continue; // Culled off-screen stroke for 60 FPS performance
-            }
-          }
           if (isReplayMode && replayRegion && !strokeIntersectsRegion(s.points, replayRegion)) {
             continue;
           }
           paintOneStroke(ctx, width, height, s);
         }
+      }
+      if (!isReplayMode) {
+        strokeCache.capture(ctx, cameraRef.current, width, height, window.devicePixelRatio || 1);
       }
     }
     if (!isReplayMode) {
@@ -1120,6 +1117,14 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
             const next = Math.round(cam.zoom * 100);
             return prev === next ? prev : next;
           });
+          const tileCount = getVisibleTileKeys(
+            cam, viewportRef.current.width, viewportRef.current.height,
+            WORLD_WIDTH, WORLD_HEIGHT, TILE_SIZE, 1,
+          ).length;
+          if (visibleTileCountRef.current !== tileCount) {
+            visibleTileCountRef.current = tileCount;
+            setVisibleTileCount(tileCount);
+          }
         }
         updateCursorOverlay();
         updateMagnifier();
@@ -1339,6 +1344,7 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
         if (state && !cancelled) {
           committedRef.current = state.strokes;
           strokesByTileRef.current.clear();
+          untiledStrokesRef.current.clear();
           appliedIdsRef.current.clear();
           for (const stroke of state.strokes) {
             addToTileIndex(stroke);
@@ -1830,7 +1836,7 @@ export function GlobalCanvas({ embedded = false, mode = "wall" }: GlobalCanvasPr
       if (!backend.supportsZoomPan) return;
       const { width, height } = viewportRef.current;
       cameraRef.current = zoomAt(cameraRef.current, factor, width / 2, height / 2, width, height);
-      scheduleRedraw({ world: true, strokes: true });
+      scheduleRedraw({ world: true, camera: true });
       captureEvent("zoom_button", { factor });
     },
     [scheduleRedraw, backend],
